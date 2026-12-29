@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# hoyoplay — jalankan HoYoPlay (launcher HoYoverse) di Linux lewat Wine.
+#
+# Ini wrapper, bukan port native: HoYoPlay tetap .exe yang dijalankan Wine.
+# Yang dirapikan: prefix Wine, mapping drive, path, log, single-instance,
+# serta integrasi menu aplikasi (.desktop + ikon).
+#
+# Env override: HYP_PREFIX, HYP_DIR, HYP_WINE, HYP_STATE, HYP_DRIVE,
+#               HYP_DRIVE_TARGET, HYP_CONFIG
+set -uo pipefail
+
+VERSION="1.1.0"
+CONFIG="${HYP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hoyoplay-wine/config.conf}"
+
+# Default; config bisa menimpanya, env bisa menimpa config.
+: "${HYP_PREFIX:=$HOME/.wine}"
+: "${HYP_DIR:=}"
+: "${HYP_WINE:=wine}"
+: "${HYP_STATE:=${XDG_STATE_HOME:-$HOME/.local/state}/hoyoplay}"
+: "${HYP_DRIVE:=d}"
+: "${HYP_DRIVE_TARGET:=}"
+
+if [ -r "$CONFIG" ]; then
+    # shellcheck disable=SC1090
+    . "$CONFIG"
+fi
+
+LOG="$HYP_STATE/hoyoplay.log"
+mkdir -p "$HYP_STATE" 2>/dev/null || true
+
+# ---------------------------------------------------------------- pretty out
+if [ -t 1 ]; then
+    C_B=$'\e[1m'; C_D=$'\e[2m'; C_R=$'\e[0m'
+    C_G=$'\e[32m'; C_Y=$'\e[33m'; C_E=$'\e[31m'; C_C=$'\e[36m'
+else
+    C_B=""; C_D=""; C_R=""; C_G=""; C_Y=""; C_E=""; C_C=""
+fi
+info() { printf '%s\n' "$*"; }
+ok()   { printf '%s✓%s %s\n' "$C_G" "$C_R" "$*"; }
+warn() { printf '%s!%s %s\n' "$C_Y" "$C_R" "$*" >&2; }
+die()  { printf '%s✗%s %s\n' "$C_E" "$C_R" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+${C_B}hoyoplay${C_R} ${C_D}v$VERSION${C_R} — HoYoPlay lewat Wine
+
+${C_B}Pemakaian${C_R}
+  hoyoplay                     buka launcher HoYoPlay
+  hoyoplay --game hk4e_global  buka launcher langsung di tab game tertentu
+  hoyoplay --wait              jalankan di foreground (log ke terminal)
+  hoyoplay --status            cek launcher jalan atau tidak
+  hoyoplay --kill              matikan launcher + helper-nya (prefix ini saja)
+  hoyoplay --restart           kill lalu buka lagi
+  hoyoplay --logs              lihat log terakhir
+  hoyoplay --print             tampilkan perintah Wine yang dipakai (dry-run)
+  hoyoplay --config            buka file konfigurasi
+  hoyoplay --help
+
+${C_B}Opsi tambahan${C_R}
+  --direct                     jalankan HYP.exe (lewati self-updater)
+  --mangohud                   aktifkan MangoHud untuk game yang diluncurkan
+  --gamescope                  bungkus dengan gamescope (butuh gamescope)
+  --debug                      WINEDEBUG=+err,+warn dan log verbose
+  -- ARG...                    teruskan sisa argumen ke launcher.exe
+
+${C_B}Lokasi${C_R}
+  prefix Wine : $HYP_PREFIX
+  instalasi   : ${HYP_DIR:-$(detect_dir_hint)}
+  konfigurasi : $CONFIG
+  log         : $LOG
+
+${C_B}Game ID${C_R}
+  hk4e_global (Genshin)  hkrpg_global (Honkai: Star Rail)
+  nap_global  (ZZZ)      bh3_global   (Honkai Impact 3rd)
+EOF
+}
+
+detect_dir_hint() {
+    for d in /mnt/data/HoYoPlay "$HOME/Games/HoYoPlay" \
+             "$HYP_PREFIX/drive_c/Program Files/HoYoPlay"; do
+        [ -f "$d/launcher.exe" ] && { printf '%s' "$d"; return; }
+    done
+    printf '%s' "(belum terdeteksi)"
+}
+
+# ------------------------------------------------------------------ helpers
+real() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }
+
+# Cari direktori instalasi HoYoPlay.
+resolve_dir() {
+    local d
+    if [ -n "$HYP_DIR" ]; then
+        [ -d "$HYP_DIR" ] || die "HYP_DIR=$HYP_DIR tidak ada."
+        printf '%s' "$HYP_DIR"; return 0
+    fi
+    for d in /mnt/data/HoYoPlay "$HOME/Games/HoYoPlay" \
+             "$HYP_PREFIX/drive_c/Program Files/HoYoPlay" \
+             "$HYP_PREFIX/drive_c/Program Files (x86)/HoYoPlay"; do
+        if [ -f "$d/launcher.exe" ] || compgen -G "$d/[0-9]*/HYP.exe" >/dev/null; then
+            printf '%s' "$d"; return 0
+        fi
+    done
+    return 1
+}
+
+# Exe yang dijalankan: launcher.exe (self-update dulu) atau HYP.exe versi terbaru.
+resolve_exe() {
+    local dir=$1
+    if [ "${DIRECT:-0}" -eq 0 ] && [ -f "$dir/launcher.exe" ]; then
+        printf '%s' "$dir/launcher.exe"; return 0
+    fi
+    local v
+    v=$(find "$dir" -mindepth 2 -maxdepth 2 -name HYP.exe -printf '%h\n' 2>/dev/null \
+        | sort -V | tail -n1)
+    if [ -n "$v" ] && [ -f "$v/HYP.exe" ]; then
+        printf '%s' "$v/HYP.exe"; return 0
+    fi
+    [ -f "$dir/HYP.exe" ] && { printf '%s' "$dir/HYP.exe"; return 0; }
+    return 1
+}
+
+# Prefix yang dipakai sebuah proses Wine (default ~/.wine kalau tidak di-set).
+prefix_of_pid() {
+    local pid=$1 p
+    p=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+        | sed -n 's/^WINEPREFIX=//p' | head -n1)
+    [ -n "$p" ] || p="$HOME/.wine"
+    real "$p"
+}
+
+is_wine_pid() {
+    local exe
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    [[ $exe == *wine* ]]
+}
+
+cmdline_of() { tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null; }
+
+# PID proses utama launcher (HYP.exe / launcher.exe / HYSafeMode.exe) di prefix ini.
+running_pids() {
+    local want pid cmd
+    want=$(real "$HYP_PREFIX")
+    for pid in $(pgrep -f 'HYP\.exe|launcher\.exe|HYSafeMode\.exe' 2>/dev/null); do
+        [ "$pid" = "$$" ] && continue
+        is_wine_pid "$pid" || continue
+        cmd=$(cmdline_of "$pid") || continue
+        case "$cmd" in
+            *HYPHelper*|*--type=*) continue ;;
+            *HYP.exe*|*launcher.exe*|*HYSafeMode.exe*) ;;
+            *) continue ;;
+        esac
+        [ "$(prefix_of_pid "$pid")" = "$want" ] || continue
+        printf '%s\n' "$pid"
+    done
+}
+
+# Semua proses milik launcher di prefix ini (termasuk helper CEF yang di-rename).
+all_prefix_pids() {
+    local want dir wdir pid cmd
+    want=$(real "$HYP_PREFIX")
+    dir=$(resolve_dir 2>/dev/null || true)
+    wdir=""
+    [ -n "$dir" ] && wdir=$(win_path "$dir" 2>/dev/null || true)
+    for pid in $(pgrep -f 'HYP|HoYoPlay|hyphelper' 2>/dev/null); do
+        [ "$pid" = "$$" ] && continue
+        is_wine_pid "$pid" || continue
+        cmd=$(cmdline_of "$pid") || continue
+        case "$cmd" in
+            *wineserver*|*winedevice*|*services.exe*|*explorer.exe*|*plugplay*|*svchost*) continue ;;
+        esac
+        if [ -n "$wdir" ] && [[ $cmd == *"$wdir"* ]]; then
+            :
+        else
+            case "$cmd" in
+                *HYP.exe*|*HYPHelper*|*HYSafeMode.exe*|*launcher.exe*) ;;
+                *) continue ;;
+            esac
+        fi
+        [ "$(prefix_of_pid "$pid")" = "$want" ] && printf '%s\n' "$pid"
+    done
+}
+
+# Pastikan drive D: (atau HYP_DRIVE) benar-benar menunjuk ke tempat instalasi.
+ensure_drive() {
+    local target=$HYP_DRIVE_TARGET
+    [ -n "$target" ] || return 0
+    local link="$HYP_PREFIX/dosdevices/${HYP_DRIVE}:"
+    [ -d "$HYP_PREFIX/dosdevices" ] || return 0
+    if [ -L "$link" ] || [ -e "$link" ]; then
+        local cur; cur=$(real "$link")
+        if [ "$cur" != "$(real "$target")" ]; then
+            warn "${HYP_DRIVE^^}: di prefix menunjuk ke $cur (bukan $target)."
+            warn "Kalau launcher bilang game tidak terinstall, betulkan mapping-nya."
+        fi
+        return 0
+    fi
+    mkdir -p "$(dirname "$link")"
+    ln -sfn "$target" "$link" && ok "mapping ${HYP_DRIVE^^}: -> $target dibuat"
+}
+
+# Konversi path Linux -> path Windows sesuai drive yang ada di prefix.
+win_path() {
+    local p base letter tgt
+    p=$(real "$1")
+    base=$(real "$HYP_PREFIX")
+    if [[ $p == "$base/drive_c" || $p == "$base/drive_c/"* ]]; then
+        printf 'C:%s' "${p#"$base/drive_c"}" | tr '/' '\\'
+        return 0
+    fi
+    for letter in "$base"/dosdevices/*:; do
+        [ -L "$letter" ] || continue
+        tgt=$(real "$letter")
+        if [[ $p == "$tgt" || $p == "$tgt/"* ]]; then
+            printf '%s:%s' "$(basename "$letter" | tr -d ':' | tr '[:lower:]' '[:upper:]')" \
+                   "${p#"$tgt"}" | tr '/' '\\'
+            return 0
+        fi
+    done
+    printf 'Z:%s' "$p" | tr '/' '\\'
+}
+
+do_status() {
+    local dir exe pids
+    printf '%sHoYoPlay status%s\n' "$C_B" "$C_R"
+    info "  prefix  : $HYP_PREFIX"
+    if dir=$(resolve_dir) && exe=$(resolve_exe "$dir"); then
+        info "  folder  : $dir"
+        info "  exe     : $exe"
+    else
+        warn "  instalasi HoYoPlay tidak ditemukan (set HYP_DIR di $CONFIG)"
+    fi
+    info "  wine    : $($HYP_WINE --version 2>/dev/null || echo 'tidak ditemukan')"
+    info "  log     : $LOG"
+    pids=$(running_pids)
+    if [ -n "$pids" ]; then
+        printf '  state   : %srunning%s (pid %s)\n' "$C_G" "$C_R" "$(echo $pids)"
+        local total
+        total=$(awk '/VmRSS/{print $2}' /proc/$(echo "$pids" | head -n1)/status 2>/dev/null)
+        [ -n "$total" ] && info "  memory  : $((total / 1024)) MB (proses utama)"
+    else
+        printf '  state   : %sstopped%s\n' "$C_D" "$C_R"
+    fi
+    if [ -s "$LOG" ]; then
+        printf '\n%s--- log terakhir ---%s\n' "$C_D" "$C_R"
+        tail -n 8 "$LOG" | sed 's/^/  /'
+    fi
+}
+
+do_kill() {
+    local pids i
+    pids=$(all_prefix_pids)
+    if [ -z "$pids" ]; then
+        ok "tidak ada proses HoYoPlay/Wine di prefix ini"
+        return 0
+    fi
+    info "menghentikan: $(echo "$pids" | tr '\n' ' ')"
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null || true
+    for i in $(seq 1 20); do
+        [ -z "$(all_prefix_pids)" ] && break
+        sleep 0.25
+    done
+    pids=$(all_prefix_pids)
+    if [ -n "$pids" ]; then
+        # shellcheck disable=SC2086
+        kill -KILL $pids 2>/dev/null || true
+        sleep 0.3
+    fi
+    if [ -n "$(all_prefix_pids)" ]; then
+        warn "masih ada proses tersisa; coba: WINEPREFIX=\"$HYP_PREFIX\" wineserver -k"
+    else
+        ok "semua proses HoYoPlay sudah berhenti"
+    fi
+}
+
+# ------------------------------------------------------------------- parse
+GAME=""; WAIT=0; RESTART=0; DIRECT=0; GAMESCOPE=0; MANGOHUD=0; DEBUG=0
+PRINT_ONLY=0; ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        -V|--version) echo "hoyoplay $VERSION"; exit 0 ;;
+        --status) do_status; exit $? ;;
+        --kill|--stop) do_kill; exit $? ;;
+        --restart) RESTART=1; shift; continue ;;
+        --wait|--foreground|-f) WAIT=1 ;;
+        --direct) DIRECT=1 ;;
+        --mangohud) MANGOHUD=1 ;;
+        --gamescope) GAMESCOPE=1 ;;
+        --debug) DEBUG=1 ;;
+        --print|--dry-run) PRINT_ONLY=1 ;;
+        --logs) if [ -f "$LOG" ]; then tail -n 50 "$LOG"; else echo "belum ada log di $LOG"; fi; exit 0 ;;
+        --pids) all_prefix_pids; exit 0 ;;
+        --config) [ -f "$CONFIG" ] || die "belum ada config: $CONFIG (jalankan install.sh)"; exec "${EDITOR:-nano}" "$CONFIG" ;;
+        --game) [ $# -ge 2 ] || die "--game butuh nilai"; GAME=$2; shift ;;
+        --game=*) GAME=${1#*=} ;;
+        --) shift; ARGS+=("$@"); break ;;
+        -*) die "opsi tidak dikenal: $1 (lihat --help)" ;;
+        *) ARGS+=("$1") ;;
+    esac
+    shift
+done
+
+command -v "$HYP_WINE" >/dev/null 2>&1 || die "wine tidak ditemukan. Install: sudo pacman -S wine wine-mono wine-gecko"
+
+DIR=$(resolve_dir) || die "Instalasi HoYoPlay tidak ditemukan.
+Pakai: hoyoplay --help, atau set HYP_DIR=/path/ke/HoYoPlay di $CONFIG"
+EXE=$(resolve_exe "$DIR") || die "launcher.exe / HYP.exe tidak ada di $DIR"
+WIN_EXE=$(win_path "$EXE")
+
+# ---------------------------------------------------------------- launching
+mkdir -p "$HYP_STATE"
+
+CMD=("$HYP_WINE" "$WIN_EXE")
+[ -n "$GAME" ] && CMD+=("--game=$GAME")
+[ ${#ARGS[@]} -gt 0 ] && CMD+=("${ARGS[@]}")
+[ "$GAMESCOPE" -eq 1 ] && CMD=(gamescope -W 1920 -H 1080 -f -- "${CMD[@]}")
+
+ENVS=("WINEPREFIX=$HYP_PREFIX" "PULSE_LATENCY_MSEC=60")
+if [ "$DEBUG" -eq 1 ]; then ENVS+=("WINEDEBUG=+err,+warn"); else ENVS+=("WINEDEBUG=-all"); fi
+[ "$MANGOHUD" -eq 1 ] && ENVS+=("MANGOHUD=1")
+
+if [ "$PRINT_ONLY" -eq 1 ]; then
+    printf 'cd %q\n' "$DIR"
+    printf 'env'; printf ' %q' "${ENVS[@]}"; printf ' %q' "${CMD[@]}"; printf '\n'
+    exit 0
+fi
+
+ensure_drive
+
+pids=$(running_pids)
+if [ -n "$pids" ] && [ "$RESTART" -eq 0 ]; then
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a HoYoPlay -i hoyoplay "HoYoPlay" "Launcher sudah berjalan."
+    fi
+    ok "HoYoPlay sudah jalan (pid $(echo $pids)). Pakai --restart untuk buka ulang."
+    exit 0
+fi
+[ "$RESTART" -eq 1 ] && do_kill
+
+if ! command -v gamescope >/dev/null 2>&1 && [ "$GAMESCOPE" -eq 1 ]; then
+    die "gamescope tidak terpasang (sudo pacman -S gamescope)"
+fi
+
+info "${C_D}»${C_R} HoYoPlay ${C_D}($DIR)${C_R}"
+
+if [ "$WAIT" -eq 1 ]; then
+    cd "$DIR" || die "tidak bisa masuk ke $DIR"
+    ok "mode foreground — Ctrl+C untuk keluar (launcher ikut berhenti)"
+    exec env "${ENVS[@]}" "${CMD[@]}"
+fi
+
+{
+    printf '\n===== %s =====\n' "$(date '+%F %T')"
+    printf 'dir=%s exe=%s game=%s\n' "$DIR" "$WIN_EXE" "${GAME:-<default>}"
+} >>"$LOG"
+
+cd "$DIR" || die "tidak bisa masuk ke $DIR"
+setsid nohup env "${ENVS[@]}" "${CMD[@]}" >>"$LOG" 2>&1 &
+
+sleep 1
+pids=$(running_pids)
+if [ -n "$pids" ]; then
+    ok "launcher berjalan (pid $(echo $pids))"
+else
+    warn "proses belum terlihat — cek log: $LOG"
+fi
+info "${C_D}log:${C_R} $LOG"
+info "${C_D}matikan:${C_R} hoyoplay --kill"
